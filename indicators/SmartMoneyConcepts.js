@@ -303,23 +303,31 @@
             var studyId = null;
             var studySource = null;
             try {
-                function isOurStudy(name, id, desc) {
-                    var n = String(name || "").toLowerCase();
-                    var d = String(desc || "").toLowerCase();
+                function isOurStudy(name, id, desc, exactOnly) {
+                    var n = String(name || "").toLowerCase().replace(/\s*\([v]?\d+(\.\d+)*\)\s*/g, " ").replace(/\s+/g, " ").trim();
+                    var d = String(desc || "").toLowerCase().replace(/\s*\([v]?\d+(\.\d+)*\)\s*/g, " ").replace(/\s+/g, " ").trim();
                     var i = String(id || "").toLowerCase();
+                    if (n === "smart money concepts" || n === "smc" || d === "smart money concepts" || i.indexOf("smartmoneyconcepts@") === 0) return true;
+                    if (exactOnly) return false;
+                    // Never hijack distinct SMC variants (Fib, Major Swing Fibs, Debug, Enhanced)
+                    var hay = n + " " + d;
+                    if (hay.indexOf("fib") !== -1 || hay.indexOf("major swing") !== -1 || hay.indexOf("debug") !== -1 || hay.indexOf("enhanced") !== -1 || hay.indexOf("enchanced") !== -1) return false;
                     return n.indexOf("smart money concepts") !== -1 ||
                            d.indexOf("smart money concepts") !== -1 ||
                            i.indexOf("smartmoneyconcepts") !== -1 ||
-                           (n.indexOf("smc") !== -1 && n.indexOf("debug") === -1);
+                           n.indexOf("smc") !== -1;
                 }
 
                 if (typeof chart.getAllStudies === "function") {
                     var studies = chart.getAllStudies();
                     for (var sIdx = 0; sIdx < studies.length; sIdx++) {
                         var stObj = studies[sIdx];
-                        if (stObj && isOurStudy(stObj.name, stObj.id, stObj.description)) {
-                            studyId = stObj.id;
-                            break;
+                        if (stObj && isOurStudy(stObj.name, stObj.id, stObj.description, true)) { studyId = stObj.id; break; }
+                    }
+                    if (!studyId) {
+                        for (var sIdx2 = 0; sIdx2 < studies.length; sIdx2++) {
+                            var stObj2 = studies[sIdx2];
+                            if (stObj2 && isOurStudy(stObj2.name, stObj2.id, stObj2.description, false)) { studyId = stObj2.id; break; }
                         }
                     }
                 }
@@ -330,15 +338,18 @@
                     }
                     if (!studySource && typeof mModel.allStudies === "function") {
                         var allSt = mModel.allStudies();
-                        for (var aIdx = 0; aIdx < allSt.length; aIdx++) {
-                            var as = allSt[aIdx];
-                            var asMeta = (typeof as.metaInfo === "function") ? as.metaInfo() : as._metaInfo;
-                            if (asMeta && isOurStudy(asMeta.name, asMeta.id, asMeta.description)) {
-                                studySource = as;
-                                if (!studyId && as.id) {
-                                    studyId = (typeof as.id === "function") ? as.id() : as.id;
+                        for (var pass = 0; pass < 2 && !studySource; pass++) {
+                            var exactOnly = pass === 0;
+                            for (var aIdx = 0; aIdx < allSt.length; aIdx++) {
+                                var as = allSt[aIdx];
+                                var asMeta = (typeof as.metaInfo === "function") ? as.metaInfo() : as._metaInfo;
+                                if (asMeta && isOurStudy(asMeta.name, asMeta.id, asMeta.description, exactOnly)) {
+                                    studySource = as;
+                                    if (!studyId && as.id) {
+                                        studyId = (typeof as.id === "function") ? as.id() : as.id;
+                                    }
+                                    break;
                                 }
-                                break;
                             }
                         }
                     }
@@ -414,9 +425,10 @@
             self._retryCount = 0;
 
             var sd = (typeof window !== "undefined" && window.TVStudyDraw) ? window.TVStudyDraw : null;
-            if (!sd && typeof window !== "undefined" && window.__tvStudyDrawLoad && !self._waitingSdLoad) {
+            var sdLoad = (typeof window !== "undefined") ? (window.__tvStudyDrawReady || window.__tvStudyDrawLoad) : null;
+            if (!sd && sdLoad && !self._waitingSdLoad) {
                 self._waitingSdLoad = true;
-                window.__tvStudyDrawLoad.then(function () {
+                sdLoad.then(function () {
                     self._waitingSdLoad = false;
                     if (!self._isDestroyed) self.renderDrawings();
                 }).catch(function () { self._waitingSdLoad = false; });
@@ -424,8 +436,8 @@
             }
             var useCanvas = Boolean(sd && typeof sd.isCanvasAvailable === "function" && sd.isCanvasAvailable(chart));
 
-            // Visibility subscription setup
-            if (source && !this._subscribedVis) {
+            // Visibility subscription setup (legacy fallback only; TVStudyDraw manages visibility natively)
+            if (!useCanvas && source && !this._subscribedVis) {
                 var props = (typeof source.properties === "function") ? source.properties() : source._properties;
                 if (props && props.visible) {
                     this._visProp = props.visible;
@@ -445,7 +457,7 @@
                     } catch (_) {}
                 }
             }
-            if (source && !this._subscribedVisEvent && typeof source.onVisibilityChanged === "function") {
+            if (!useCanvas && source && !this._subscribedVisEvent && typeof source.onVisibilityChanged === "function") {
                 try {
                     var visEv = source.onVisibilityChanged();
                     if (visEv && typeof visEv.subscribe === "function") {
@@ -481,8 +493,17 @@
                 } catch (_) {}
             }
 
-            if (source && typeof source.isSourceHidden === "function" && source.isSourceHidden()) {
-                this.clearDrawings();
+            var isHidden = false;
+            if (source) {
+                try { if (typeof source.isVisible === "function" && !source.isVisible()) isHidden = true; } catch (_) {}
+                try { if (typeof source.isSourceHidden === "function" && source.isSourceHidden()) isHidden = true; } catch (_) {}
+            }
+            if (isHidden) {
+                if (useCanvas && typeof sd.bindHidden === "function") {
+                    sd.bindHidden(this, chart, source, studyId);
+                } else {
+                    this.clearDrawings();
+                }
                 return;
             }
 
