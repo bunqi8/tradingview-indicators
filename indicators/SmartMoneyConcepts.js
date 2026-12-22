@@ -173,6 +173,7 @@
                 this._heartbeatInterval = null;
             }
             this._drawnShapeIds = [];
+            this._drawingPool = null;
             this.clearDrawings();
 
             // Historical bar series
@@ -233,9 +234,16 @@
                 this._heartbeatInterval = null;
             }
             this.clearDrawings();
+            if (typeof window !== "undefined" && window.TVStudyDraw && typeof window.TVStudyDraw.destroyInstance === "function") {
+                try { window.TVStudyDraw.destroyInstance(this); } catch (_) {}
+            }
             if (this._visProp && typeof this._visProp.unsubscribe === "function") {
                 try { this._visProp.unsubscribe(this); } catch (_) {}
                 this._visProp = null;
+            }
+            if (this._vrEv && typeof this._vrEv.unsubscribe === "function") {
+                try { this._vrEv.unsubscribe(this); } catch (_) {}
+                this._vrEv = null;
             }
             if (this._cachedStudyInfo && this._cachedStudyInfo.source && typeof this._cachedStudyInfo.source.onVisibilityChanged === "function") {
                 try {
@@ -253,6 +261,7 @@
             this.times = [];
             this.parsedHighs = [];
             this.parsedLows = [];
+            this.trHistory = [];
             this.atrHistory = [];
             this.breakouts = [];
             this.equalHighsLows = [];
@@ -350,49 +359,20 @@
             }
             this._renderGen = (this._renderGen || 0) + 1;
             var chart = this.getChart();
-            var idsToRemove = (this._drawnShapeIds || []).slice();
-            if (typeof window !== "undefined" && window.__smc_drawnShapeIds) {
-                idsToRemove = idsToRemove.concat(window.__smc_drawnShapeIds);
-                window.__smc_drawnShapeIds = [];
+            if (typeof window !== "undefined" && window.TVStudyDraw && typeof window.TVStudyDraw.clearInstance === "function") {
+                try { window.TVStudyDraw.clearInstance(this); } catch (_) {}
             }
-
-            try {
-                if (chart && chart._chartWidget && chart._chartWidget.model && chart._chartWidget.model().model) {
-                    var mModel = chart._chartWidget.model().model();
-                    var info = this._cachedStudyInfo;
-                    var sSource = info ? info.source : null;
-                    var sId = info ? info.id : null;
-                    if (typeof mModel.allLineTools === "function") {
-                        var lts = mModel.allLineTools();
-                        for (var ltIdx = 0; ltIdx < lts.length; ltIdx++) {
-                            var lt = lts[ltIdx];
-                            if (!lt) continue;
-                            var isOurTool = false;
-                            if (typeof lt.ownerSource === "function") {
-                                var os = lt.ownerSource();
-                                var osId = os ? ((typeof os.id === "function") ? os.id() : os.id) : null;
-                                if (os && (os === sSource || (sId && osId && osId === sId))) {
-                                    isOurTool = true;
-                                }
-                            }
-                            var ltId = (typeof lt.id === "function") ? lt.id() : lt.id;
-                            if (isOurTool && ltId && idsToRemove.indexOf(ltId) === -1) {
-                                idsToRemove.push(ltId);
-                            }
-                        }
-                    }
-                }
-            } catch (_) {}
-
+            if (this._drawingPool && typeof this._drawingPool.clearAll === "function") {
+                try { this._drawingPool.clearAll(chart); } catch (_) {}
+            }
+            var idsToRemove = (this._drawnShapeIds || []).slice();
             if (chart && typeof chart.removeEntity === "function") {
                 var seen = {};
                 for (var i = 0; i < idsToRemove.length; i++) {
                     var id = idsToRemove[i];
                     if (id && !seen[id]) {
                         seen[id] = true;
-                        try {
-                            chart.removeEntity(id, { disableUndo: true });
-                        } catch (_) {}
+                        try { chart.removeEntity(id, { disableUndo: true }); } catch (_) {}
                     }
                 }
             }
@@ -420,17 +400,29 @@
             var studyId = info.id;
             var self = this;
 
-            if (!chart || typeof chart.createMultipointShape !== "function") {
+            if (!chart || (typeof chart.createMultipointShape !== "function" && !(typeof window !== "undefined" && window.TVStudyDraw))) {
                 if (!self._retryCount) self._retryCount = 0;
                 if (self._retryCount < 20) {
                     self._retryCount++;
-                    setTimeout(function () {
+                    if (self._renderTimer) clearTimeout(self._renderTimer);
+                    self._renderTimer = setTimeout(function () {
                         if (!self._isDestroyed) self.renderDrawings();
                     }, 200);
                 }
                 return;
             }
             self._retryCount = 0;
+
+            var sd = (typeof window !== "undefined" && window.TVStudyDraw) ? window.TVStudyDraw : null;
+            if (!sd && typeof window !== "undefined" && window.__tvStudyDrawLoad && !self._waitingSdLoad) {
+                self._waitingSdLoad = true;
+                window.__tvStudyDrawLoad.then(function () {
+                    self._waitingSdLoad = false;
+                    if (!self._isDestroyed) self.renderDrawings();
+                }).catch(function () { self._waitingSdLoad = false; });
+                return;
+            }
+            var useCanvas = Boolean(sd && typeof sd.isCanvasAvailable === "function" && sd.isCanvasAvailable(chart));
 
             // Visibility subscription setup
             if (source && !this._subscribedVis) {
@@ -472,12 +464,13 @@
                 } catch (_) {}
             }
 
-            // Visible Range Subscription for Dynamic 40k+ Pan/Zoom Rendering
-            if (chart && !this._subscribedVisibleRange && typeof chart.onVisibleRangeChanged === "function") {
+            // Visible Range Subscription only needed for legacy fallback mode (TVStudyDraw culls natively inside _drawSources)
+            if (!useCanvas && chart && !this._subscribedVisibleRange && typeof chart.onVisibleRangeChanged === "function") {
                 try {
                     var vrEv = chart.onVisibleRangeChanged();
                     if (vrEv && typeof vrEv.subscribe === "function") {
                         this._subscribedVisibleRange = true;
+                        this._vrEv = vrEv;
                         vrEv.subscribe(this, function () {
                             if (self._renderTimer) clearTimeout(self._renderTimer);
                             self._renderTimer = setTimeout(function () {
@@ -493,11 +486,15 @@
                 return;
             }
 
-            // Periodic heartbeat to auto-clean drawings if study is removed
-            if (!this._heartbeatStarted) {
+            // Heartbeat only in legacy fallback mode (canvas renderer prunes orphan study scenes natively on paint)
+            if (!useCanvas && !this._heartbeatStarted) {
                 this._heartbeatStarted = true;
                 this._heartbeatInterval = setInterval(function () {
-                    if (self._isDestroyed) return;
+                    if (self._isDestroyed) {
+                        clearInterval(self._heartbeatInterval);
+                        self._heartbeatInterval = null;
+                        return;
+                    }
                     var c = self.getChart();
                     if (!c) return;
                     var found = false;
@@ -505,61 +502,65 @@
                         if (typeof c.getAllStudies === "function") {
                             var sts = c.getAllStudies();
                             for (var k = 0; k < sts.length; k++) {
+                                var sId = String(sts[k].id || "");
+                                if (studyId && sId === studyId) { found = true; break; }
                                 var sName = (sts[k].name || "").toLowerCase();
                                 var sDesc = (sts[k].description || "").toLowerCase();
-                                var sId = (sts[k].id || "").toLowerCase();
-                                if (sName.indexOf("smart money concepts") !== -1 ||
-                                    sDesc.indexOf("smart money concepts") !== -1 ||
-                                    sId.indexOf("smartmoneyconcepts") !== -1 ||
-                                    (sName.indexOf("smc") !== -1 && sName.indexOf("debug") === -1)) {
-                                    found = true;
-                                    break;
+                                if (!studyId && (sName.indexOf("smart money concepts") !== -1 || sDesc.indexOf("smart money concepts") !== -1)) {
+                                    found = true; break;
                                 }
                             }
                         }
                     } catch (_) {}
                     if (self._studyEverFound && !found) {
+                        clearInterval(self._heartbeatInterval);
+                        self._heartbeatInterval = null;
                         self._isDestroyed = true;
                         self.clearDrawings();
                     }
                 }, 1000);
             }
 
-            this.clearDrawings();
-            var currentGen = self._renderGen;
-
             var times = this.times || [];
             var totalBars = times.length;
             if (totalBars < 2) return;
 
-            var timeDiff = (times[totalBars - 1] - times[0]) / Math.max(1, totalBars - 1);
+            var timeDiff = (sd && sd.math && typeof sd.math.computeMedianBarStepSec === "function")
+                ? sd.math.computeMedianBarStepSec(times, 32)
+                : ((times[totalBars - 1] > times[totalBars - 2]) ? (times[totalBars - 1] - times[totalBars - 2]) : 300);
             if (!timeDiff || isNaN(timeDiff) || timeDiff <= 0) timeDiff = 300;
 
-            function track(res) {
-                if (!res) return;
-                function recordId(id) {
-                    if (!id) return;
-                    var sid = (typeof id === "string") ? id : (id.id ? (typeof id.id === "function" ? id.id() : id.id) : id);
-                    if (!sid) return;
-                    if (self._isDestroyed || self._renderGen !== currentGen) {
-                        try {
-                            if (chart && typeof chart.removeEntity === "function") {
-                                chart.removeEntity(sid, { disableUndo: true });
-                            }
-                        } catch (_) {}
-                        return;
-                    }
-                    self._drawnShapeIds.push(sid);
-                    if (typeof window !== "undefined") {
-                        window.__smc_drawnShapeIds = window.__smc_drawnShapeIds || [];
-                        window.__smc_drawnShapeIds.push(sid);
-                    }
+            var scene = { lines: [], boxes: [], labels: [], linefills: [] };
+            var desiredShapes = [];
+
+            function pushLine(key, t1, off1, p1, t2, off2, p2, col, width, style, extend) {
+                if (useCanvas) {
+                    scene.lines.push({ t1: t1, off1: off1 || 0, p1: p1, t2: t2, off2: off2 || 0, p2: p2, color: col, width: width || 1, style: style || 0, extend: extend || "none" });
+                    return;
                 }
-                if (typeof res.then === "function") {
-                    res.then(recordId).catch(function () {});
-                } else {
-                    recordId(res);
+                var opts = { shape: "trend_line", lock: true, disableSelection: true, disableSave: true, disableUndo: true, overrides: { linecolor: col, linewidth: width || 1, linestyle: style || 0, "linetooltrendline.linecolor": col, "linetooltrendline.linewidth": width || 1, "linetooltrendline.linestyle": style || 0 } };
+                if (studyId) opts.ownerStudyId = studyId;
+                desiredShapes.push({ key: key, type: "multipoint", points: [{ time: t1 + (off1 || 0) * timeDiff, price: p1 }, { time: t2 + (off2 || 0) * timeDiff, price: p2 }], options: opts });
+            }
+            function pushBox(key, t1, off1, top, t2, off2, bottom, bgCol, borderCol, borderW) {
+                if (useCanvas) {
+                    scene.boxes.push({ t1: t1, off1: off1 || 0, t2: t2, off2: off2 || 0, top: Math.max(top, bottom), bottom: Math.min(top, bottom), bgColor: bgCol || null, borderColor: borderW > 0 ? borderCol : null, borderWidth: borderW || 0 });
+                    return;
                 }
+                var drawBd = borderW > 0 && !!borderCol;
+                var opts = { shape: "rectangle", lock: true, disableSelection: true, disableSave: true, disableUndo: true, overrides: { fillBackground: !!bgCol, backgroundColor: bgCol || "rgba(0,0,0,0)", backgroundTransparency: 75, drawBorder: drawBd, borderColor: drawBd ? borderCol : "rgba(0,0,0,0)", color: drawBd ? borderCol : "rgba(0,0,0,0)", linewidth: drawBd ? borderW : 0 } };
+                if (studyId) opts.ownerStudyId = studyId;
+                desiredShapes.push({ key: key, type: "multipoint", points: [{ time: t1 + (off1 || 0) * timeDiff, price: top }, { time: t2 + (off2 || 0) * timeDiff, price: bottom }], options: opts });
+            }
+            function pushLabel(key, t1, t2, off1, price, text, col, size, interp) {
+                if (useCanvas) {
+                    scene.labels.push({ t: t1, t2: t2 || 0, off: off1 || 0, price: price, text: text, color: col, size: size || 10, bold: true, style: "none", interp: !!interp });
+                    return;
+                }
+                var tPos = t2 ? Math.round(t1 + 0.5 * (t2 - t1)) : (t1 + (off1 || 0) * timeDiff);
+                var opts = { shape: "text", text: text, lock: true, disableSelection: true, disableSave: true, disableUndo: true, overrides: { color: col, textColor: col, fontsize: size || 10, bold: true, fillBackground: false, backgroundColor: "rgba(0,0,0,0)", drawBorder: false, borderColor: "rgba(0,0,0,0)" } };
+                if (studyId) opts.ownerStudyId = studyId;
+                desiredShapes.push({ key: key, type: "single", point: { time: tPos, price: price }, options: opts, isText: true });
             }
 
             var isDark = (typeof document !== "undefined" && document.body && (document.body.classList.contains("theme-dark") || document.body.getAttribute("data-theme") === "dark")) || false;
@@ -634,7 +635,7 @@
                 if (latestSwBull) breakoutsToDraw.push(latestSwBull);
                 if (latestSwBear) breakoutsToDraw.push(latestSwBear);
             } else if (!isPresentMode) {
-                // Filter by chosen candle limit / viewport
+                // Filter by chosen candle limit / viewport (canvas mode keeps up to 1000 items with O(log N + visible) culling)
                 var filteredBreakouts = [];
                 for (var fI = 0; fI < breakoutsToDraw.length; fI++) {
                     var bItem = breakoutsToDraw[fI];
@@ -642,9 +643,9 @@
                         filteredBreakouts.push(bItem);
                     }
                 }
-                // Cap to 250 visible line tools at a time for smooth 60fps rendering across 40k bars
-                if (filteredBreakouts.length > 250) {
-                    filteredBreakouts = filteredBreakouts.slice(filteredBreakouts.length - 250);
+                var boCap = useCanvas ? 1000 : 250;
+                if (filteredBreakouts.length > boCap) {
+                    filteredBreakouts = filteredBreakouts.slice(filteredBreakouts.length - boCap);
                 }
                 breakoutsToDraw = filteredBreakouts;
             }
@@ -658,61 +659,13 @@
                 var isBull = (brk.bias === "BULLISH");
                 var col = brk.internal ? (isBull ? internalBullColor : internalBearColor) : (isBull ? swingBullColor : swingBearColor);
                 var fSize = brk.internal ? intFSize : swFSize;
-                var lStyle = brk.internal ? 2 : 0; // 2=dashed, 0=solid
-                var tMid = Math.round(tStart + 0.5 * (tEnd - tStart));
-
-                // 1a. Horizontal Level Line
-                try {
-                    var lOpts = {
-                        shape: "trend_line",
-                        lock: true,
-                        disableSelection: true,
-                        disableSave: true,
-                        disableUndo: true,
-                        overrides: {
-                            "linecolor": col,
-                            "linewidth": 1,
-                            "linestyle": lStyle,
-                            "linetooltrendline.linecolor": col,
-                            "linetooltrendline.linewidth": 1,
-                            "linetooltrendline.linestyle": lStyle
-                        }
-                    };
-                    if (studyId) lOpts.ownerStudyId = studyId;
-                    track(chart.createMultipointShape([
-                        { time: tStart, price: brk.level },
-                        { time: tEnd, price: brk.level }
-                    ], lOpts));
-                } catch (_) {}
-
-                // 1b. Badge Text Label at Midpoint ('BOS' or 'CHoCH')
-                try {
-                    var txtOpts = {
-                        shape: "text",
-                        text: brk.tag,
-                        lock: true,
-                        disableSelection: true,
-                        disableSave: true,
-                        disableUndo: true,
-                        overrides: {
-                            "color": col,
-                            "textColor": col,
-                            "fontsize": fSize,
-                            "bold": true,
-                            "fillBackground": false,
-                            "backgroundColor": "rgba(0,0,0,0)",
-                            "drawBorder": false,
-                            "borderColor": "rgba(0,0,0,0)"
-                        }
-                    };
-                    if (studyId) txtOpts.ownerStudyId = studyId;
-                    track(chart.createShape({ time: tMid, price: brk.level }, txtOpts));
-                } catch (_) {}
+                var lStyle = brk.internal ? 2 : 0;
+                var bKey = "bo_" + (brk.internal ? "i" : "s") + "_" + tStart + "_" + tEnd;
+                pushLine(bKey + "_l", tStart, 0, brk.level, tEnd, 0, brk.level, col, 1, lStyle);
+                pushLabel(bKey + "_t", tStart, tEnd, 0, brk.level, brk.tag, col, fSize, true);
             }
 
-            // ==========================================
-            // 2. RENDER SWING POINTS ('HH', 'LH', 'HL', 'LL')
-            // ==========================================
+            // 2. SWING POINTS ('HH', 'LH', 'HL', 'LL')
             if (this._showSwings && this.swingLabels && this.swingLabels.length > 0) {
                 var swLabels = this.swingLabels;
                 if (isPresentMode) {
@@ -720,44 +673,20 @@
                 } else {
                     var fSw = [];
                     for (var swI = 0; swI < swLabels.length; swI++) {
-                        if (swLabels[swI].time >= startLimitTime && swLabels[swI].time <= endLimitTime) {
-                            fSw.push(swLabels[swI]);
-                        }
+                        if (swLabels[swI].time >= startLimitTime && swLabels[swI].time <= endLimitTime) fSw.push(swLabels[swI]);
                     }
-                    if (fSw.length > 100) fSw = fSw.slice(fSw.length - 100);
+                    var swCap = useCanvas ? 500 : 100;
+                    if (fSw.length > swCap) fSw = fSw.slice(fSw.length - swCap);
                     swLabels = fSw;
                 }
                 for (var sIdx = 0; sIdx < swLabels.length; sIdx++) {
                     var sl = swLabels[sIdx];
                     var sCol = (sl.tag === "HH" || sl.tag === "LH") ? swingBearColor : swingBullColor;
-                    try {
-                        var slOpts = {
-                            shape: "text",
-                            text: sl.tag,
-                            lock: true,
-                            disableSelection: true,
-                            disableSave: true,
-                            disableUndo: true,
-                            overrides: {
-                                "color": sCol,
-                                "textColor": sCol,
-                                "fontsize": 9,
-                                "bold": true,
-                                "fillBackground": false,
-                                "backgroundColor": "rgba(0,0,0,0)",
-                                "drawBorder": false,
-                                "borderColor": "rgba(0,0,0,0)"
-                            }
-                        };
-                        if (studyId) slOpts.ownerStudyId = studyId;
-                        track(chart.createShape({ time: sl.time, price: sl.level }, slOpts));
-                    } catch (_) {}
+                    pushLabel("sw_" + sl.time + "_" + sl.tag, sl.time, 0, 0, sl.level, sl.tag, sCol, 9, false);
                 }
             }
 
-            // ==========================================
-            // 3. RENDER EQUAL HIGHS & EQUAL LOWS (EQH / EQL)
-            // ==========================================
+            // 3. EQUAL HIGHS & EQUAL LOWS (EQH / EQL)
             if (this._showEqual && this.equalHighsLows && this.equalHighsLows.length > 0) {
                 var eqList = this.equalHighsLows;
                 if (isPresentMode) {
@@ -765,423 +694,84 @@
                 } else {
                     var fEq = [];
                     for (var eqI = 0; eqI < eqList.length; eqI++) {
-                        if (eqList[eqI].t2 >= startLimitTime && eqList[eqI].t1 <= endLimitTime) {
-                            fEq.push(eqList[eqI]);
-                        }
+                        if (eqList[eqI].t2 >= startLimitTime && eqList[eqI].t1 <= endLimitTime) fEq.push(eqList[eqI]);
                     }
-                    if (fEq.length > 50) fEq = fEq.slice(fEq.length - 50);
+                    var eqCap = useCanvas ? 300 : 50;
+                    if (fEq.length > eqCap) fEq = fEq.slice(fEq.length - eqCap);
                     eqList = fEq;
                 }
                 for (var eIdx = 0; eIdx < eqList.length; eIdx++) {
                     var eq = eqList[eIdx];
-                    var isEqh = (eq.tag === "EQH");
-                    var eqCol = isEqh ? swingBearColor : swingBullColor;
-                    var eqMidTime = Math.round(eq.t1 + 0.5 * (eq.t2 - eq.t1));
-
-                    // Dotted line
-                    try {
-                        var eqLineOpts = {
-                            shape: "trend_line",
-                            lock: true,
-                            disableSelection: true,
-                            disableSave: true,
-                            disableUndo: true,
-                            overrides: {
-                                "linecolor": eqCol,
-                                "linewidth": 1,
-                                "linestyle": 1, // dotted
-                                "linetooltrendline.linecolor": eqCol,
-                                "linetooltrendline.linewidth": 1,
-                                "linetooltrendline.linestyle": 1
-                            }
-                        };
-                        if (studyId) eqLineOpts.ownerStudyId = studyId;
-                        track(chart.createMultipointShape([
-                            { time: eq.t1, price: eq.level },
-                            { time: eq.t2, price: eq.level }
-                        ], eqLineOpts));
-                    } catch (_) {}
-
-                    // Label 'EQH' or 'EQL'
-                    try {
-                        var eqLabelOpts = {
-                            shape: "text",
-                            text: eq.tag,
-                            lock: true,
-                            disableSelection: true,
-                            disableSave: true,
-                            disableUndo: true,
-                            overrides: {
-                                "color": eqCol,
-                                "textColor": eqCol,
-                                "fontsize": eqFSize,
-                                "bold": true,
-                                "fillBackground": false,
-                                "backgroundColor": "rgba(0,0,0,0)",
-                                "drawBorder": false,
-                                "borderColor": "rgba(0,0,0,0)"
-                            }
-                        };
-                        if (studyId) eqLabelOpts.ownerStudyId = studyId;
-                        track(chart.createShape({ time: eqMidTime, price: eq.level }, eqLabelOpts));
-                    } catch (_) {}
+                    var eqCol = (eq.tag === "EQH") ? swingBearColor : swingBullColor;
+                    var eKey = "eq_" + eq.t1 + "_" + eq.t2;
+                    pushLine(eKey + "_l", eq.t1, 0, eq.level, eq.t2, 0, eq.level, eqCol, 1, 1);
+                    pushLabel(eKey + "_t", eq.t1, eq.t2, 0, eq.level, eq.tag, eqCol, eqFSize, true);
                 }
             }
 
-            // ==========================================
-            // 4. RENDER ORDER BLOCKS (Active / Unmitigated)
-            // ==========================================
+            // 4. ORDER BLOCKS (Active / Unmitigated) — exact +20 bar offset (no weekend skew!)
             var lastBarTime = times[totalBars - 1];
-            var rightExtendBar = lastBarTime + 20 * timeDiff;
-
             function renderOrderBlockBoxes(obs, maxCount, isInternal) {
                 if (!obs || obs.length === 0) return;
                 var count = Math.min(maxCount, obs.length);
                 for (var oIdx = 0; oIdx < count; oIdx++) {
                     var b = obs[oIdx];
                     var isBear = (b.bias === -1);
-                    var bColor = "";
-                    if (isMonochrome) {
-                        bColor = isBear ? "rgba(93, 96, 107, 0.25)" : "rgba(178, 181, 190, 0.25)";
-                    } else if (isInternal) {
-                        bColor = isBear ? hexToRgba(self._intBearObColor || "rgba(247, 124, 128, 0.2)", 0.25) : hexToRgba(self._intBullObColor || "rgba(49, 121, 245, 0.2)", 0.25);
-                    } else {
-                        bColor = isBear ? hexToRgba(self._swBearObColor || "rgba(178, 40, 51, 0.2)", 0.25) : hexToRgba(self._swBullObColor || "rgba(24, 72, 204, 0.2)", 0.25);
-                    }
-                    var borderColor = isInternal ? "rgba(0,0,0,0)" : (isBear ? (self._swBearObColor || "#b22833") : (self._swBullObColor || "#1848cc"));
-                    var drawBorders = !isInternal;
-
-                    try {
-                        var obOpts = {
-                            shape: "rectangle",
-                            lock: true,
-                            disableSelection: true,
-                            disableSave: true,
-                            disableUndo: true,
-                            overrides: {
-                                "fillBackground": true,
-                                "backgroundColor": bColor,
-                                "backgroundTransparency": 75,
-                                "drawBorder": drawBorders,
-                                "borderColor": borderColor,
-                                "color": borderColor,
-                                "linewidth": 1,
-                                "linetoolrectangle.fillBackground": true,
-                                "linetoolrectangle.backgroundColor": bColor,
-                                "linetoolrectangle.backgroundTransparency": 75,
-                                "linetoolrectangle.drawBorder": drawBorders,
-                                "linetoolrectangle.borderColor": borderColor,
-                                "linetoolrectangle.color": borderColor,
-                                "linetoolrectangle.linewidth": 1
-                            }
-                        };
-                        if (studyId) obOpts.ownerStudyId = studyId;
-                        track(chart.createMultipointShape([
-                            { time: b.barTime, price: b.barHigh },
-                            { time: rightExtendBar, price: b.barLow }
-                        ], obOpts));
-                    } catch (_) {}
+                    var bColor = isMonochrome
+                        ? (isBear ? "rgba(93, 96, 107, 0.25)" : "rgba(178, 181, 190, 0.25)")
+                        : (isInternal
+                            ? hexToRgba(isBear ? (self._intBearObColor || "rgba(247, 124, 128, 0.2)") : (self._intBullObColor || "rgba(49, 121, 245, 0.2)"), 0.25)
+                            : hexToRgba(isBear ? (self._swBearObColor || "rgba(178, 40, 51, 0.2)") : (self._swBullObColor || "rgba(24, 72, 204, 0.2)"), 0.25));
+                    var borderCol = isInternal ? null : (isBear ? (self._swBearObColor || "#b22833") : (self._swBullObColor || "#1848cc"));
+                    pushBox((isInternal ? "iob_" : "sob_") + b.barTime + "_" + b.bias, b.barTime, 0, b.barHigh, lastBarTime, 20, b.barLow, bColor, borderCol, isInternal ? 0 : 1);
                 }
             }
+            if (this._showInternalOB) renderOrderBlockBoxes(this.internalOrderBlocks, this._intObSize, true);
+            if (this._showSwingOB) renderOrderBlockBoxes(this.swingOrderBlocks, this._swObSize, false);
 
-            if (this._showInternalOB) {
-                renderOrderBlockBoxes(this.internalOrderBlocks, this._intObSize, true);
-            }
-            if (this._showSwingOB) {
-                renderOrderBlockBoxes(this.swingOrderBlocks, this._swObSize, false);
-            }
-
-            // ==========================================
-            // 5. RENDER STRONG & WEAK HIGHS / LOWS
-            // ==========================================
+            // 5. STRONG & WEAK HIGHS / LOWS — exact +20 bar offset
             if (this._showHighLowSwings && this.trailing && !isNaN(this.trailing.top) && !isNaN(this.trailing.bottom)) {
-                var trTop = this.trailing.top;
-                var trBtm = this.trailing.bottom;
+                var trTop = this.trailing.top, trBtm = this.trailing.bottom;
                 var tTopStart = this.trailing.lastTopTime || times[0];
                 var tBtmStart = this.trailing.lastBottomTime || times[0];
-
-                var topLabelText = (this.swingTrend === -1) ? "Strong High" : "Weak High";
-                var btmLabelText = (this.swingTrend === 1) ? "Strong Low" : "Weak Low";
-
-                // Top Line & Label
-                try {
-                    var shOpts = {
-                        shape: "trend_line",
-                        lock: true,
-                        disableSelection: true,
-                        disableSave: true,
-                        disableUndo: true,
-                        overrides: {
-                            "linecolor": swingBearColor,
-                            "linewidth": 1,
-                            "linestyle": 0,
-                            "linetooltrendline.linecolor": swingBearColor,
-                            "linetooltrendline.linewidth": 1,
-                            "linetooltrendline.linestyle": 0
-                        }
-                    };
-                    if (studyId) shOpts.ownerStudyId = studyId;
-                    track(chart.createMultipointShape([
-                        { time: tTopStart, price: trTop },
-                        { time: rightExtendBar, price: trTop }
-                    ], shOpts));
-
-                    var shTxtOpts = {
-                        shape: "text",
-                        text: topLabelText,
-                        lock: true,
-                        disableSelection: true,
-                        disableSave: true,
-                        disableUndo: true,
-                        overrides: {
-                            "color": swingBearColor,
-                            "textColor": swingBearColor,
-                            "fontsize": 9,
-                            "bold": true,
-                            "fillBackground": false,
-                            "backgroundColor": "rgba(0,0,0,0)",
-                            "drawBorder": false,
-                            "borderColor": "rgba(0,0,0,0)"
-                        }
-                    };
-                    if (studyId) shTxtOpts.ownerStudyId = studyId;
-                    track(chart.createShape({ time: rightExtendBar, price: trTop }, shTxtOpts));
-                } catch (_) {}
-
-                // Bottom Line & Label
-                try {
-                    var slOpts = {
-                        shape: "trend_line",
-                        lock: true,
-                        disableSelection: true,
-                        disableSave: true,
-                        disableUndo: true,
-                        overrides: {
-                            "linecolor": swingBullColor,
-                            "linewidth": 1,
-                            "linestyle": 0,
-                            "linetooltrendline.linecolor": swingBullColor,
-                            "linetooltrendline.linewidth": 1,
-                            "linetooltrendline.linestyle": 0
-                        }
-                    };
-                    if (studyId) slOpts.ownerStudyId = studyId;
-                    track(chart.createMultipointShape([
-                        { time: tBtmStart, price: trBtm },
-                        { time: rightExtendBar, price: trBtm }
-                    ], slOpts));
-
-                    var slTxtOpts = {
-                        shape: "text",
-                        text: btmLabelText,
-                        lock: true,
-                        disableSelection: true,
-                        disableSave: true,
-                        disableUndo: true,
-                        overrides: {
-                            "color": swingBullColor,
-                            "textColor": swingBullColor,
-                            "fontsize": 9,
-                            "bold": true,
-                            "fillBackground": false,
-                            "backgroundColor": "rgba(0,0,0,0)",
-                            "drawBorder": false,
-                            "borderColor": "rgba(0,0,0,0)"
-                        }
-                    };
-                    if (studyId) slTxtOpts.ownerStudyId = studyId;
-                    track(chart.createShape({ time: rightExtendBar, price: trBtm }, slTxtOpts));
-                } catch (_) {}
+                pushLine("sw_hi_l", tTopStart, 0, trTop, lastBarTime, 20, trTop, swingBearColor, 1, 0);
+                pushLabel("sw_hi_t", lastBarTime, 0, 20, trTop, (this.swingTrend === -1) ? "Strong High" : "Weak High", swingBearColor, 9, false);
+                pushLine("sw_lo_l", tBtmStart, 0, trBtm, lastBarTime, 20, trBtm, swingBullColor, 1, 0);
+                pushLabel("sw_lo_t", lastBarTime, 0, 20, trBtm, (this.swingTrend === 1) ? "Strong Low" : "Weak Low", swingBullColor, 9, false);
             }
 
-            // ==========================================
-            // 6. RENDER PREMIUM / DISCOUNT / EQUILIBRIUM ZONES
-            // ==========================================
+            // 6. PREMIUM / DISCOUNT / EQUILIBRIUM ZONES
             if (this._showZones && this.trailing && !isNaN(this.trailing.top) && !isNaN(this.trailing.bottom) && this.trailing.top > this.trailing.bottom) {
-                var zTop = this.trailing.top;
-                var zBtm = this.trailing.bottom;
-                var zStart = this.trailing.barTime || times[0];
-                var zMidTime = Math.round(zStart + 0.5 * (lastBarTime - zStart));
-
+                var zTop = this.trailing.top, zBtm = this.trailing.bottom, zStart = this.trailing.barTime || times[0];
                 var premCol = isMonochrome ? "#5d606b" : (this._premZoneColor || "#F23645");
                 var eqCol = this._eqZoneColor || "#878b94";
                 var discCol = isMonochrome ? "#b2b5be" : (this._discZoneColor || "#089981");
-
-                // Premium Box (top down to 95% top + 5% btm)
-                try {
-                    var pOpts = {
-                        shape: "rectangle",
-                        lock: true,
-                        disableSelection: true,
-                        disableSave: true,
-                        disableUndo: true,
-                        overrides: {
-                            "fillBackground": true,
-                            "backgroundColor": hexToRgba(premCol, 0.2),
-                            "backgroundTransparency": 80,
-                            "drawBorder": false,
-                            "borderColor": "rgba(0,0,0,0)",
-                            "color": "rgba(0,0,0,0)",
-                            "linewidth": 0
-                        }
-                    };
-                    if (studyId) pOpts.ownerStudyId = studyId;
-                    track(chart.createMultipointShape([
-                        { time: zStart, price: zTop },
-                        { time: lastBarTime, price: 0.95 * zTop + 0.05 * zBtm }
-                    ], pOpts));
-
-                    var pTxt = {
-                        shape: "text",
-                        text: "Premium",
-                        lock: true,
-                        disableSelection: true,
-                        disableSave: true,
-                        disableUndo: true,
-                        overrides: {
-                            "color": premCol,
-                            "textColor": premCol,
-                            "fontsize": 10,
-                            "bold": true,
-                            "fillBackground": false,
-                            "backgroundColor": "rgba(0,0,0,0)",
-                            "drawBorder": false,
-                            "borderColor": "rgba(0,0,0,0)"
-                        }
-                    };
-                    if (studyId) pTxt.ownerStudyId = studyId;
-                    track(chart.createShape({ time: zMidTime, price: zTop }, pTxt));
-                } catch (_) {}
-
-                // Equilibrium Zone (midline +/- 2.5%)
-                var eqMidline = 0.5 * (zTop + zBtm);
-                try {
-                    var eqOpts = {
-                        shape: "rectangle",
-                        lock: true,
-                        disableSelection: true,
-                        disableSave: true,
-                        disableUndo: true,
-                        overrides: {
-                            "fillBackground": true,
-                            "backgroundColor": hexToRgba(eqCol, 0.2),
-                            "backgroundTransparency": 80,
-                            "drawBorder": false,
-                            "borderColor": "rgba(0,0,0,0)",
-                            "color": "rgba(0,0,0,0)",
-                            "linewidth": 0
-                        }
-                    };
-                    if (studyId) eqOpts.ownerStudyId = studyId;
-                    track(chart.createMultipointShape([
-                        { time: zStart, price: 0.525 * zTop + 0.475 * zBtm },
-                        { time: lastBarTime, price: 0.525 * zBtm + 0.475 * zTop }
-                    ], eqOpts));
-
-                    var eqTxt = {
-                        shape: "text",
-                        text: "Equilibrium",
-                        lock: true,
-                        disableSelection: true,
-                        disableSave: true,
-                        disableUndo: true,
-                        overrides: {
-                            "color": eqCol,
-                            "textColor": eqCol,
-                            "fontsize": 10,
-                            "bold": true,
-                            "fillBackground": false,
-                            "backgroundColor": "rgba(0,0,0,0)",
-                            "drawBorder": false,
-                            "borderColor": "rgba(0,0,0,0)"
-                        }
-                    };
-                    if (studyId) eqTxt.ownerStudyId = studyId;
-                    track(chart.createShape({ time: lastBarTime, price: eqMidline }, eqTxt));
-                } catch (_) {}
-
-                // Discount Zone (95% btm + 5% top down to btm)
-                try {
-                    var dOpts = {
-                        shape: "rectangle",
-                        lock: true,
-                        disableSelection: true,
-                        disableSave: true,
-                        disableUndo: true,
-                        overrides: {
-                            "fillBackground": true,
-                            "backgroundColor": hexToRgba(discCol, 0.2),
-                            "backgroundTransparency": 80,
-                            "drawBorder": false,
-                            "borderColor": "rgba(0,0,0,0)",
-                            "color": "rgba(0,0,0,0)",
-                            "linewidth": 0
-                        }
-                    };
-                    if (studyId) dOpts.ownerStudyId = studyId;
-                    track(chart.createMultipointShape([
-                        { time: zStart, price: 0.95 * zBtm + 0.05 * zTop },
-                        { time: lastBarTime, price: zBtm }
-                    ], dOpts));
-
-                    var dTxt = {
-                        shape: "text",
-                        text: "Discount",
-                        lock: true,
-                        disableSelection: true,
-                        disableSave: true,
-                        disableUndo: true,
-                        overrides: {
-                            "color": discCol,
-                            "textColor": discCol,
-                            "fontsize": 10,
-                            "bold": true,
-                            "fillBackground": false,
-                            "backgroundColor": "rgba(0,0,0,0)",
-                            "drawBorder": false,
-                            "borderColor": "rgba(0,0,0,0)"
-                        }
-                    };
-                    if (studyId) dTxt.ownerStudyId = studyId;
-                    track(chart.createShape({ time: zMidTime, price: zBtm }, dTxt));
-                } catch (_) {}
+                pushBox("pd_prem_b", zStart, 0, zTop, lastBarTime, 0, 0.95 * zTop + 0.05 * zBtm, hexToRgba(premCol, 0.2), null, 0);
+                pushLabel("pd_prem_t", zStart, lastBarTime, 0, zTop, "Premium", premCol, 10, true);
+                pushBox("pd_eq_b", zStart, 0, 0.525 * zTop + 0.475 * zBtm, lastBarTime, 0, 0.525 * zBtm + 0.475 * zTop, hexToRgba(eqCol, 0.2), null, 0);
+                pushLabel("pd_eq_t", lastBarTime, 0, 0, 0.5 * (zTop + zBtm), "Equilibrium", eqCol, 10, false);
+                pushBox("pd_disc_b", zStart, 0, 0.95 * zBtm + 0.05 * zTop, lastBarTime, 0, zBtm, hexToRgba(discCol, 0.2), null, 0);
+                pushLabel("pd_disc_t", zStart, lastBarTime, 0, zBtm, "Discount", discCol, 10, true);
             }
 
-            // ==========================================
-            // 7. RENDER FAIR VALUE GAPS (FVG)
-            // ==========================================
+            // 7. FAIR VALUE GAPS (FVG) — exact bar offset
             if (this._showFvg && this.fairValueGaps && this.fairValueGaps.length > 0) {
                 var fvgs = this.fairValueGaps;
-                var fvgCount = Math.min(30, fvgs.length);
-                for (var fIdx = fvgs.length - fvgCount; fIdx < fvgs.length; fIdx++) {
+                var fvgCount = Math.min(useCanvas ? 150 : 30, fvgs.length);
+                for (var fIdx = 0; fIdx < fvgCount; fIdx++) {
                     var fvg = fvgs[fIdx];
-                    var isBullFvg = (fvg.bias === 1);
-                    var fvgCol = isBullFvg ? (self._fvgBullColor || "rgba(0, 255, 104, 0.3)") : (self._fvgBearColor || "rgba(255, 0, 8, 0.3)");
-                    var fvgBg = hexToRgba(fvgCol, 0.25);
-                    try {
-                        var fvgOpts = {
-                            shape: "rectangle",
-                            lock: true,
-                            disableSelection: true,
-                            disableSave: true,
-                            disableUndo: true,
-                            overrides: {
-                                "fillBackground": true,
-                                "backgroundColor": fvgBg,
-                                "backgroundTransparency": 75,
-                                "drawBorder": false,
-                                "borderColor": "rgba(0,0,0,0)",
-                                "color": "rgba(0,0,0,0)",
-                                "linewidth": 0
-                            }
-                        };
-                        if (studyId) fvgOpts.ownerStudyId = studyId;
-                        track(chart.createMultipointShape([
-                            { time: fvg.t1, price: fvg.top },
-                            { time: fvg.t2, price: fvg.bottom }
-                        ], fvgOpts));
-                    } catch (_) {}
+                    var fvgCol = (fvg.bias === 1) ? (self._fvgBullColor || "rgba(0, 255, 104, 0.3)") : (self._fvgBearColor || "rgba(255, 0, 8, 0.3)");
+                    pushBox("fvg_" + fvg.t1 + "_" + fvg.bias, fvg.t1, 0, fvg.top, fvg.baseT2 || fvg.t1, fvg.extBars || 1, fvg.bottom, hexToRgba(fvgCol, 0.25), null, 0);
                 }
+            }
+
+            if (useCanvas) {
+                sd.syncScene(this, chart, scene, { studyId: studyId, source: source });
+            } else {
+                if (!this._drawingPool && typeof window !== "undefined" && typeof window.SmartDrawingPool === "function") {
+                    this._drawingPool = new window.SmartDrawingPool();
+                }
+                if (this._drawingPool) this._drawingPool.sync(desiredShapes, chart, studyId);
             }
         };
 
@@ -1684,28 +1274,32 @@
                 var last2High = this.highs[bar_index - 2];
                 var last2Low = this.lows[bar_index - 2];
 
-                var barDeltaPercent = (lastOpen !== 0) ? ((lastClose - lastOpen) / (lastOpen * 100.0)) : 0;
+                var barDeltaPercent = (lastOpen !== 0) ? (((lastClose - lastOpen) / lastOpen) * 100.0) : 0;
                 var threshold = 0;
 
                 var bullFvg = (low > last2High && lastClose > last2High && barDeltaPercent > threshold);
                 var bearFvg = (high < last2Low && lastClose < last2Low && -barDeltaPercent > threshold);
 
                 if (bullFvg) {
+                    if (this.fairValueGaps.length >= 300) this.fairValueGaps.pop();
                     this.fairValueGaps.unshift({
                         top: low,
                         bottom: last2High,
                         bias: 1,
                         t1: lastTime,
-                        t2: timeSec + in_fvgExtend * timeDiff
+                        baseT2: timeSec,
+                        extBars: in_fvgExtend
                     });
                 }
                 if (bearFvg) {
+                    if (this.fairValueGaps.length >= 300) this.fairValueGaps.pop();
                     this.fairValueGaps.unshift({
                         top: last2Low,
                         bottom: high,
                         bias: -1,
                         t1: lastTime,
-                        t2: timeSec + in_fvgExtend * timeDiff
+                        baseT2: timeSec,
+                        extBars: in_fvgExtend
                     });
                 }
 
