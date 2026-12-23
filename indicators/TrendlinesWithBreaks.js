@@ -21,7 +21,7 @@
                     textColor: "#FFFFFF",
                     size: "tiny",
                     text: "B",
-                    visible: false
+                    visible: true
                 },
                 plot_dn_break: {
                     plottype: "shape_label_down",
@@ -30,7 +30,7 @@
                     textColor: "#FFFFFF",
                     size: "tiny",
                     text: "B",
-                    visible: false
+                    visible: true
                 }
             },
             inputs: {
@@ -41,7 +41,8 @@
                 in_showExt: true,
                 in_upColor: "#089981",
                 in_dnColor: "#F23645",
-                in_showBreaks: false
+                in_showBreaks: false,
+                in_showConfirmTail: true
             }
         },
         inputs: [
@@ -52,20 +53,30 @@
             { id: "in_showExt", name: "Show Extended Lines", defval: true, type: "bool" },
             { id: "in_upColor", name: "Up Trendline Color", defval: "#089981", type: "text" },
             { id: "in_dnColor", name: "Down Trendline Color", defval: "#F23645", type: "text" },
-            { id: "in_showBreaks", name: "Show Breakout Labels (B)", defval: false, type: "bool" }
+            { id: "in_showBreaks", name: "Show Breakout Labels (B)", defval: false, type: "bool" },
+            { id: "in_showConfirmTail", name: "Show Unconfirmed Dashed Tail", defval: true, type: "bool", tooltip: "Draw dashed tail from pivot to confirm bar with a live confirmation dot (●) so you can see exactly when each trendline became live." }
         ],
         plots: [
             { id: "plot_up_break", type: "shapes" },
             { id: "plot_dn_break", type: "shapes" }
         ],
         styles: {
-            plot_up_break: { title: "Upper Break", isHidden: true, size: "tiny", text: "B" },
-            plot_dn_break: { title: "Lower Break", isHidden: true, size: "tiny", text: "B" }
+            plot_up_break: { title: "Upper Break", isHidden: false, size: "tiny", text: "B" },
+            plot_dn_break: { title: "Lower Break", isHidden: false, size: "tiny", text: "B" }
         }
     },
     constructor: function () {
-        var MAX_TWB_PIVOTS = 20000;
-        var DRAW_CAPS = { lines: 40000 };
+        var MAX_TWB_PIVOTS = 100000;
+        var DRAW_CAPS = { lines: 200000, labels: 100000 };
+
+        function hexToRgba(hex, alpha) {
+            var s = String(hex || "").trim();
+            var m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(s);
+            if (!m) return s || ("rgba(128,128,128," + alpha + ")");
+            var h = m[1];
+            if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+            return "rgba(" + parseInt(h.slice(0, 2), 16) + "," + parseInt(h.slice(2, 4), 16) + "," + parseInt(h.slice(4, 6), 16) + "," + alpha + ")";
+        }
 
         this._resetState = function () {
             this._twbBars = [];
@@ -131,8 +142,11 @@
 
             var upColor = this._cfg_upColor || "#089981";
             var dnColor = this._cfg_dnColor || "#F23645";
+            var upTailColor = hexToRgba(upColor, 0.55);
+            var dnTailColor = hexToRgba(dnColor, 0.55);
             var showExt = this._cfg_showExt !== false;
             var backpaint = this._cfg_backpaint !== false;
+            var showConfirmTail = this._cfg_showConfirmTail !== false;
             var len = this._cfg_length || 14;
             var dt = this._twbDtEst > 0 ? this._twbDtEst : 300;
             var curIdx = this._twbLastBarIdx;
@@ -140,6 +154,23 @@
             if (!curTimeSec) return;
 
             var lines = [];
+            var labels = [];
+
+            function pushTrendSegment(pTime, pPrice, cTime, cBar, pBar, endT, endP, slope, isUpper, color, tailColor, tagText) {
+                if (backpaint && showConfirmTail && cTime > pTime && cBar > pBar) {
+                    var cPrice = isUpper ? (pPrice - slope * (cBar - pBar)) : (pPrice + slope * (cBar - pBar));
+                    if (endT > cTime) {
+                        lines.push({ t1: pTime, p1: pPrice, t2: cTime, p2: cPrice, color: tailColor, width: 1, style: "dashed" });
+                        lines.push({ t1: cTime, p1: cPrice, t2: endT, p2: endP, color: color, width: 1.5, style: "solid" });
+                    } else {
+                        lines.push({ t1: pTime, p1: pPrice, t2: endT, p2: endP, color: tailColor, width: 1, style: "dashed" });
+                    }
+                    labels.push({ t: cTime, price: cPrice, text: "●", color: color, size: 8, style: "none", tooltip: tagText + " live @ " + cPrice.toFixed(2) });
+                } else {
+                    lines.push({ t1: pTime, p1: pPrice, t2: endT, p2: endP, color: color, width: 1.5, style: "solid" });
+                }
+            }
+
             var uPivs = this._twbUpper || [];
             for (var i = 0; i < uPivs.length; i++) {
                 var ph = uPivs[i];
@@ -157,14 +188,14 @@
                     endBar = Math.max(startBar, nStartBar - 1);
                     endTime = Math.max(startTime + dt, nStartTime - dt);
                 } else {
-                    endBar = backpaint ? Math.max(startBar, curIdx - len) : curIdx;
-                    endTime = backpaint ? Math.max(startTime, curTimeSec - dt * len) : curTimeSec;
+                    endBar = Math.max(startBar, curIdx);
+                    endTime = Math.max(startTime, curTimeSec);
                 }
                 if (endTime <= startTime) endTime = startTime + dt;
                 var endPrice = startPrice - ph.slope * Math.max(1, endBar - startBar);
-                lines.push({ t1: startTime, p1: startPrice, t2: endTime, p2: endPrice, color: upColor, width: 1.5, style: "solid" });
+                pushTrendSegment(startTime, startPrice, ph.confirmTime || 0, ph.confirmBar || 0, ph.pivotBar, endTime, endPrice, ph.slope, true, upColor, upTailColor, "Green TL");
                 if (isLast && showExt) {
-                    lines.push({ t1: endTime, p1: endPrice, t2: endTime + dt * 24, p2: endPrice - ph.slope * 24, color: upColor, width: 1, style: "dashed" });
+                    lines.push({ t1: endTime, p1: endPrice, t2: endTime + dt * 24, p2: endPrice - ph.slope * 24, color: hexToRgba(upColor, 0.75), width: 1, style: "dashed" });
                 }
             }
 
@@ -185,19 +216,19 @@
                     lEndBar = Math.max(lStartBar, nLStartBar - 1);
                     lEndTime = Math.max(lStartTime + dt, nLStartTime - dt);
                 } else {
-                    lEndBar = backpaint ? Math.max(lStartBar, curIdx - len) : curIdx;
-                    lEndTime = backpaint ? Math.max(lStartTime, curTimeSec - dt * len) : curTimeSec;
+                    lEndBar = Math.max(lStartBar, curIdx);
+                    lEndTime = Math.max(lStartTime, curTimeSec);
                 }
                 if (lEndTime <= lStartTime) lEndTime = lStartTime + dt;
                 var lEndPrice = lStartPrice + pl.slope * Math.max(1, lEndBar - lStartBar);
-                lines.push({ t1: lStartTime, p1: lStartPrice, t2: lEndTime, p2: lEndPrice, color: dnColor, width: 1.5, style: "solid" });
+                pushTrendSegment(lStartTime, lStartPrice, pl.confirmTime || 0, pl.confirmBar || 0, pl.pivotBar, lEndTime, lEndPrice, pl.slope, false, dnColor, dnTailColor, "Red TL");
                 if (isLastL && showExt) {
-                    lines.push({ t1: lEndTime, p1: lEndPrice, t2: lEndTime + dt * 24, p2: lEndPrice + pl.slope * 24, color: dnColor, width: 1, style: "dashed" });
+                    lines.push({ t1: lEndTime, p1: lEndPrice, t2: lEndTime + dt * 24, p2: lEndPrice + pl.slope * 24, color: hexToRgba(dnColor, 0.75), width: 1, style: "dashed" });
                 }
             }
 
             try {
-                window.TVStudyDraw.syncScene(this, ch, { lines: lines }, { name: "Trendlines with Breaks", caps: DRAW_CAPS });
+                window.TVStudyDraw.syncScene(this, ch, { lines: lines, labels: labels }, { name: "Trendlines with Breaks", caps: DRAW_CAPS });
             } catch (_) {}
         };
 
@@ -206,7 +237,7 @@
             this._input = get_input || this._input;
 
             var in_length = 14, in_mult = 1.0, in_calcMethod = "Atr";
-            var in_backpaint = true, in_showExt = true, in_upColor = "#089981", in_dnColor = "#F23645", in_showBreaks = false;
+            var in_backpaint = true, in_showExt = true, in_upColor = "#089981", in_dnColor = "#F23645", in_showBreaks = false, in_showConfirmTail = true;
             if (typeof this._input === "function") {
                 var v0 = this._input(0); if (v0 !== undefined) in_length = Math.max(1, Math.round(Number(v0)));
                 var v1 = this._input(1); if (v1 !== undefined) in_mult = Math.max(0, Number(v1));
@@ -216,6 +247,7 @@
                 var v5 = this._input(5); if (v5 !== undefined) in_upColor = String(v5);
                 var v6 = this._input(6); if (v6 !== undefined) in_dnColor = String(v6);
                 var v7 = this._input(7); if (v7 !== undefined) in_showBreaks = v7 === true;
+                var v8 = this._input(8); if (v8 !== undefined) in_showConfirmTail = Boolean(v8);
             }
             this._cfg_length = in_length;
             this._cfg_mult = in_mult;
@@ -224,6 +256,7 @@
             this._cfg_showExt = in_showExt;
             this._cfg_upColor = in_upColor;
             this._cfg_dnColor = in_dnColor;
+            this._cfg_showConfirmTail = in_showConfirmTail;
 
             var bar_index = PineJS.Std.n(this._context);
             var open = PineJS.Std.open(this._context);
@@ -341,7 +374,7 @@
             if (!isNaN(pl)) this._twbDnos = 0;
             else if (this._twbHasPL && close < (this._twbLowerVal + this._twbLowerSlope * in_length)) this._twbDnos = 1;
 
-            var rKey = this._twbUpper.length + "|" + this._twbLower.length + "|" + bar_index + "|" + in_backpaint + "|" + in_showExt + "|" + in_upColor + "|" + in_dnColor;
+            var rKey = this._twbUpper.length + "|" + this._twbLower.length + "|" + bar_index + "|" + in_backpaint + "|" + in_showExt + "|" + in_showConfirmTail + "|" + in_upColor + "|" + in_dnColor;
             if (rKey !== this._twbLastRenderKey && typeof setTimeout !== "undefined") {
                 this._twbLastRenderKey = rKey;
                 if (this._renderTimer) clearTimeout(this._renderTimer);
