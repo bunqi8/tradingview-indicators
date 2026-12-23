@@ -64,8 +64,8 @@
         }
     },
     constructor: function () {
-        var MAX_TWB_PIVOTS = 6000;
-        var DRAW_CAPS = { lines: 16000 };
+        var MAX_TWB_PIVOTS = 20000;
+        var DRAW_CAPS = { lines: 40000 };
 
         this._resetState = function () {
             this._twbBars = [];
