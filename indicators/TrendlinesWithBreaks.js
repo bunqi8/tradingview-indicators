@@ -31,6 +31,14 @@
                     size: "tiny",
                     text: "B",
                     visible: true
+                },
+                plot_dummy: {
+                    plottype: 0,
+                    linewidth: 1,
+                    color: "#089981",
+                    transparency: 100,
+                    trackPrice: false,
+                    visible: true
                 }
             },
             inputs: {
@@ -58,11 +66,13 @@
         ],
         plots: [
             { id: "plot_up_break", type: "shapes" },
-            { id: "plot_dn_break", type: "shapes" }
+            { id: "plot_dn_break", type: "shapes" },
+            { id: "plot_dummy", type: "line" }
         ],
         styles: {
             plot_up_break: { title: "Upper Break", isHidden: false, size: "tiny", text: "B" },
-            plot_dn_break: { title: "Lower Break", isHidden: false, size: "tiny", text: "B" }
+            plot_dn_break: { title: "Lower Break", isHidden: false, size: "tiny", text: "B" },
+            plot_dummy: { title: "Keep Alive", isHidden: true, histogramBase: 0 }
         }
     },
     constructor: function () {
@@ -266,7 +276,7 @@
             var rawTs = PineJS.Std.time(this._context);
             var timeSec = rawTs > 1e11 ? Math.floor(rawTs / 1000) : Math.floor(rawTs || 0);
             if (!Number.isFinite(open) || !Number.isFinite(high) || !Number.isFinite(low) || !Number.isFinite(close)) {
-                return [NaN, NaN];
+                return [NaN, NaN, NaN];
             }
 
             if (!this._twbBars || bar_index === 0 || (Number.isFinite(this._twbLastTimeSec) && timeSec < this._twbLastTimeSec)) {
@@ -387,7 +397,7 @@
 
             var upBreak = (in_showBreaks && this._twbHasPH && this._twbUpos > prevUp) ? low : NaN;
             var dnBreak = (in_showBreaks && this._twbHasPL && this._twbDnos > prevDn) ? high : NaN;
-            return [upBreak, dnBreak];
+            return [upBreak, dnBreak, NaN];
         };
     }
 })
