@@ -103,7 +103,17 @@
             this._twbLastBarIdx = -1;
             this._twbLastTimeSec = NaN;
             this._twbDtEst = 300;
+            this._twbDtSamples = [];
             this._twbLastRenderKey = "";
+        };
+
+        this._medianDt = function () {
+            var arr = this._twbDtSamples;
+            if (!arr || !arr.length) return this._twbDtEst > 0 ? this._twbDtEst : 300;
+            var s = arr.slice().sort(function (a, b) { return a - b; });
+            var m = s.length >> 1;
+            var med = (s.length & 1) ? s[m] : Math.round((s[m - 1] + s[m]) / 2);
+            return med > 0 ? med : (this._twbDtEst > 0 ? this._twbDtEst : 300);
         };
 
         this.getChart = function () {
@@ -158,7 +168,7 @@
             var backpaint = this._cfg_backpaint !== false;
             var showConfirmTail = this._cfg_showConfirmTail !== false;
             var len = this._cfg_length || 14;
-            var dt = this._twbDtEst > 0 ? this._twbDtEst : 300;
+            var dt = this._medianDt ? this._medianDt() : (this._twbDtEst > 0 ? this._twbDtEst : 300);
             var curIdx = this._twbLastBarIdx;
             var curTimeSec = Number.isFinite(this._twbLastTimeSec) ? this._twbLastTimeSec : 0;
             if (!curTimeSec) return;
@@ -205,7 +215,7 @@
                 var endPrice = startPrice - ph.slope * Math.max(1, endBar - startBar);
                 pushTrendSegment(startTime, startPrice, ph.confirmTime || 0, ph.confirmBar || 0, ph.pivotBar, endTime, endPrice, ph.slope, true, upColor, upTailColor, "Green TL");
                 if (isLast && showExt) {
-                    lines.push({ t1: endTime, p1: endPrice, t2: endTime + dt * 24, p2: endPrice - ph.slope * 24, color: hexToRgba(upColor, 0.75), width: 1, style: "dashed" });
+                    lines.push({ atLast1: true, off1: 0, p1: endPrice, atLast2: true, off2: 24, p2: endPrice - ph.slope * 24, extend: "right", color: hexToRgba(upColor, 0.75), width: 1, style: "dashed" });
                 }
             }
 
@@ -233,7 +243,7 @@
                 var lEndPrice = lStartPrice + pl.slope * Math.max(1, lEndBar - lStartBar);
                 pushTrendSegment(lStartTime, lStartPrice, pl.confirmTime || 0, pl.confirmBar || 0, pl.pivotBar, lEndTime, lEndPrice, pl.slope, false, dnColor, dnTailColor, "Red TL");
                 if (isLastL && showExt) {
-                    lines.push({ t1: lEndTime, p1: lEndPrice, t2: lEndTime + dt * 24, p2: lEndPrice + pl.slope * 24, color: hexToRgba(dnColor, 0.75), width: 1, style: "dashed" });
+                    lines.push({ atLast1: true, off1: 0, p1: lEndPrice, atLast2: true, off2: 24, p2: lEndPrice + pl.slope * 24, extend: "right", color: hexToRgba(dnColor, 0.75), width: 1, style: "dashed" });
                 }
             }
 
@@ -293,7 +303,12 @@
             var prevBar = this._twbBars.length > 0 ? this._twbBars[this._twbBars.length - 1] : null;
             if (prevBar && timeSec > prevBar.timeSec) {
                 var diff = timeSec - prevBar.timeSec;
-                if (diff > 0 && diff < 86400 * 35) this._twbDtEst = diff;
+                if (diff > 0 && diff < 86400 * 35) {
+                    if (!this._twbDtSamples) this._twbDtSamples = [];
+                    this._twbDtSamples.push(diff);
+                    if (this._twbDtSamples.length > 32) this._twbDtSamples.shift();
+                    this._twbDtEst = this._medianDt();
+                }
             }
             var tr = prevBar ? Math.max(high - low, Math.abs(high - prevBar.close), Math.abs(low - prevBar.close)) : (high - low);
             var currentAtr = (prevBar && Number.isFinite(prevBar.atr)) ? ((prevBar.atr * (in_length - 1) + tr) / in_length) : tr;
